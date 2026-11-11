@@ -1,6 +1,7 @@
 name: Build and Push Server Base Images
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "*"
@@ -31,38 +32,110 @@ jobs:
             server:
               - 'server/**'
           force-filters: |
-            - '.github/workflows/build-server-base.yml'
-          force: ${{ startsWith(github.ref, 'refs/tags') || github.ref_name == 'main' }}
+            - '.github/workflows/build-server.yml'
+
+  matrix:
+    runs-on: ubuntu-latest
+    needs: pre-job
+    if: ${{ fromJSON(needs.pre-job.outputs.should_run).server == true }}
+    permissions:
+        contents: read
+    outputs:
+        matrix: ${{ steps.get-versions.outputs.result }}
+    steps:
+        - name: Checkout to repository
+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+        - id: get-versions
+          name: Get dependency versions
+          uses: mikefarah/yq@1b9b4ac5187171d2e5e3129be0cfa827c7f9d53d # v4.53.3
+          with:
+            cmd: yq -n -o=json -I=0 '.target = ["dev", "prod"]'
 
   build_and_push:
-    needs: pre-job
-    uses: immich-app/devtools/.github/workflows/multi-runner-build.yml@4d420cf8e5ea499f99b2c2849ff9a219d5f7b178 # multi-runner-build-workflow-v4.0.0
+    runs-on: ubuntu-latest
+    needs: [pre-job, matrix]
     if: ${{ fromJSON(needs.pre-job.outputs.should_run).server == true }}
     strategy:
-      fail-fast: true
-      matrix:
-        target: ["dev", "prod"]
-    permissions:
-      contents: read
-      actions: read
-      packages: write
-    with:
-      image: base-server-${{ matrix.target }}
-      context: server
-      dockerfile: server/Dockerfile
-      target: ${{ matrix.target }}
-      tags: |
-        type=ref,event=branch
-        type=ref,event=pr
-        type=sha,format=long,prefix=commit-
-        type=ref,event=tag
+      # Prevent a failure in one image from stopping the other builds
+      fail-fast: false
+      matrix: ${{ fromJson(needs.matrix.outputs.matrix) }}
 
-  success-check:
-    needs: build_and_push
-    permissions: {}
-    runs-on: ubuntu-latest
-    if: always()
     steps:
-      - uses: immich-app/devtools/actions/success-check@81113db03f6d743efee81e0058c0b43f6cd6f36d # success-check-action-v0.0.6
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          needs: ${{ toJSON(needs) }}
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine version change
+        id: changed-version
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
+        run: |
+          CHANGED_FILES=$(git diff --name-only $BASE...HEAD)
+          echo $CHANGED_FILES
+          if echo "$CHANGED_FILES" | grep -q -e "^server/" -e "^.github/workflows/build-server-base.yml$"; then
+            echo "any_changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "any_changed=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Determine image push
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        id: should-release
+        with:
+          script: |
+            if (context.eventName == "pull_request") return false;
+            if (context.eventName == "workflow_dispatch") return true;
+            return "${{ steps.changed-version.outputs.any_changed }}" == "true";
+
+      - name: Generate docker image tags
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          flavor: |
+            # Disable latest tag
+            latest=false
+          images: |
+            name=ghcr.io/${{ github.repository_owner }}/immich-app/base-server-${{ matrix.target }}
+          tags: |
+            type=ref,event=tag
+
+      - name: Build and push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: server/
+          platforms: linux/loong64
+          push: ${{ steps.should-release.outputs.result }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: ${{ steps.metadata.outputs.tags }}
+          target: ${{ matrix.target }}
+          labels: ${{ steps.metadata.outputs.labels }}
+
+  results:
+      if: ${{ always() }}
+      runs-on: ubuntu-latest
+      name: Image build success
+      needs: [build_and_push]
+      steps:
+        - run: |
+            result="${{ needs.build_and_push.result }}"
+            if [[ $result == "success" || $result == "skipped" ]]; then
+              exit 0
+            else
+              exit 1
+            fi
